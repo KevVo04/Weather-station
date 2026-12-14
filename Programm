@@ -1,0 +1,236 @@
+#include <Arduino.h>
+#include <Wire.h>
+#include <U8g2lib.h>
+#include <DHT.h>
+#include <WiFi.h>
+#include <HTTPClient.h>
+#include <ArduinoJson.h>
+#include <time.h>
+
+// --- 1. WLAN CONFIG ---
+const char* WIFI_SSID = "DEIN_WLAN_NAME";
+const char* WIFI_PASS = "DEIN_WLAN_PASSWORT";
+
+// --- 2. HARDWARE PINS (Carenuity C3 Mini) ---
+constexpr int I2C_SDA_PIN = 8;     // D2 (A-Seite)
+constexpr int I2C_SCL_PIN = 10;    // D1 (A-Seite)
+constexpr int DHT_PIN     = 4;     // DHT11 Datenleitung
+constexpr int BUTTON_PIN  = 5;     // Taster nach GND (INPUT_PULLUP)
+#define DHTTYPE DHT11
+
+U8G2_SSD1306_64X48_ER_F_HW_I2C u8g2(U8G2_R0, /* reset=*/ U8X8_PIN_NONE);
+DHT dht(DHT_PIN, DHTTYPE);
+
+// --- 3. ZUSTÄNDE & TIMING ---
+int currentView = 0;               // 0 = Sensor, 1 = Wetter Schweinfurt, 2 = Uhrzeit
+
+bool lastButtonReading = HIGH;
+bool stableButtonState = HIGH;
+unsigned long lastDebounceTime = 0;
+constexpr unsigned long debounceDelay = 40;
+
+float localTemp = NAN;
+float localHum  = NAN;
+unsigned long lastSensorRead = 0;
+constexpr unsigned long sensorInterval = 2000;
+
+String swTemp = "--";
+String swWind = "--";
+unsigned long lastWeatherFetch = 0;
+bool hasWeatherFetchedOnce = false;
+constexpr unsigned long weatherInterval = 600000;  // 10 Minuten
+
+unsigned long lastNtpSync = 0;
+constexpr unsigned long ntpInterval = 3600000;     // 1 Stunde
+
+unsigned long lastDisplayDraw = 0;
+constexpr unsigned long displayInterval = 100;
+
+void syncTimeNtp() {
+  configTzTime("CET-1CEST,M3.5.0,M10.5.0/3", "pool.ntp.org", "time.nist.gov");
+  struct tm timeinfo;
+  if (getLocalTime(&timeinfo, 3000)) {
+    Serial.println("NTP-Uhrzeit synchronisiert.");
+  } else {
+    Serial.println("NTP-Sync aktuell nicht erreichbar.");
+  }
+}
+
+void fetchSchweinfurtWeather() {
+  if (WiFi.status() != WL_CONNECTED) {
+    Serial.println("Kein WLAN - Wetterabruf uebersprungen.");
+    return;
+  }
+
+  WiFiClient client;
+  HTTPClient http;
+  const char* url =
+    "http://api.open-meteo.com/v1/forecast?latitude=50.0421&longitude=10.2281&current=temperature_2m,wind_speed_10m";
+
+  if (!http.begin(client, url)) {
+    Serial.println("HTTP begin fehlgeschlagen.");
+    return;
+  }
+
+  int httpCode = http.GET();
+  if (httpCode == HTTP_CODE_OK) {
+    String payload = http.getString();
+
+    JsonDocument doc;
+    DeserializationError error = deserializeJson(doc, payload);
+
+    if (!error) {
+      float temp = doc["current"]["temperature_2m"];
+      float wind = doc["current"]["wind_speed_10m"];
+
+      swTemp = String(temp, 1);
+      swWind = String(wind, 1);
+      Serial.printf("Wetter SW -> Temp: %s C, Wind: %s km/h\n", swTemp.c_str(), swWind.c_str());
+    } else {
+      Serial.print("JSON Parse Fehler: ");
+      Serial.println(error.c_str());
+    }
+  } else {
+    Serial.printf("HTTP Fehler Code: %d\n", httpCode);
+  }
+
+  http.end();
+}
+
+void readLocalSensor() {
+  unsigned long now = millis();
+  if (lastSensorRead == 0 || (now - lastSensorRead >= sensorInterval)) {
+    lastSensorRead = now;
+    float h = dht.readHumidity();
+    float t = dht.readTemperature();
+
+    if (!isnan(h) && !isnan(t)) {
+      localHum = h;
+      localTemp = t;
+    }
+  }
+}
+
+void handleButton() {
+  bool reading = digitalRead(BUTTON_PIN);
+
+  if (reading != lastButtonReading) {
+    lastDebounceTime = millis();
+  }
+
+  if ((millis() - lastDebounceTime) > debounceDelay) {
+    if (reading != stableButtonState) {
+      stableButtonState = reading;
+      if (stableButtonState == LOW) {
+        currentView = (currentView + 1) % 3;
+      }
+    }
+  }
+
+  lastButtonReading = reading;
+}
+
+void drawDisplay() {
+  u8g2.clearBuffer();
+  u8g2.setFont(u8g2_font_6x10_tf);
+
+  char buf1[20];
+  char buf2[20];
+
+  if (currentView == 0) {
+    u8g2.drawStr(0, 10, "Lokal DHT11");
+    if (isnan(localTemp) || isnan(localHum)) {
+      snprintf(buf1, sizeof(buf1), "T: --.- C");
+      snprintf(buf2, sizeof(buf2), "F: --.- %%");
+    } else {
+      snprintf(buf1, sizeof(buf1), "T: %.1f C", localTemp);
+      snprintf(buf2, sizeof(buf2), "F: %.1f %%", localHum);
+    }
+    u8g2.drawStr(0, 26, buf1);
+    u8g2.drawStr(0, 40, buf2);
+  } else if (currentView == 1) {
+    u8g2.drawStr(0, 10, "Wetter SW");
+    snprintf(buf1, sizeof(buf1), "T: %s C", swTemp.c_str());
+    snprintf(buf2, sizeof(buf2), "W: %s kmh", swWind.c_str());
+    u8g2.drawStr(0, 26, buf1);
+    u8g2.drawStr(0, 40, buf2);
+  } else {
+    u8g2.drawStr(0, 10, "Uhrzeit");
+    struct tm timeinfo;
+    if (getLocalTime(&timeinfo, 50)) {
+      strftime(buf1, sizeof(buf1), "%H:%M:%S", &timeinfo);
+      strftime(buf2, sizeof(buf2), "%d.%m.%Y", &timeinfo);
+    } else {
+      snprintf(buf1, sizeof(buf1), "--:--:--");
+      snprintf(buf2, sizeof(buf2), "Kein Sync");
+    }
+    u8g2.drawStr(0, 26, buf1);
+    u8g2.drawStr(0, 40, buf2);
+  }
+
+  u8g2.sendBuffer();
+}
+
+void setup() {
+  Serial.begin(115200);
+  delay(200);
+
+  pinMode(BUTTON_PIN, INPUT_PULLUP);
+
+  Wire.begin(I2C_SDA_PIN, I2C_SCL_PIN);
+  u8g2.begin();
+  dht.begin();
+
+  u8g2.clearBuffer();
+  u8g2.setFont(u8g2_font_6x10_tf);
+  u8g2.drawStr(0, 14, "WLAN...");
+  u8g2.sendBuffer();
+
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(WIFI_SSID, WIFI_PASS);
+
+  unsigned long startAttempt = millis();
+  while (WiFi.status() != WL_CONNECTED && (millis() - startAttempt < 15000)) {
+    delay(250);
+  }
+
+  if (WiFi.status() == WL_CONNECTED) {
+    Serial.print("WLAN verbunden, IP: ");
+    Serial.println(WiFi.localIP());
+    syncTimeNtp();
+    lastNtpSync = millis();
+    fetchSchweinfurtWeather();
+    lastWeatherFetch = millis();
+    hasWeatherFetchedOnce = true;
+  } else {
+    Serial.println("WLAN-Verbindung fehlgeschlagen.");
+  }
+
+  readLocalSensor();
+  drawDisplay();
+}
+
+void loop() {
+  handleButton();
+  readLocalSensor();
+
+  unsigned long now = millis();
+
+  if (WiFi.status() == WL_CONNECTED) {
+    if (!hasWeatherFetchedOnce || (now - lastWeatherFetch >= weatherInterval)) {
+      lastWeatherFetch = now;
+      hasWeatherFetchedOnce = true;
+      fetchSchweinfurtWeather();
+    }
+
+    if (now - lastNtpSync >= ntpInterval) {
+      lastNtpSync = now;
+      syncTimeNtp();
+    }
+  }
+
+  if (now - lastDisplayDraw >= displayInterval) {
+    lastDisplayDraw = now;
+    drawDisplay();
+  }
+}
